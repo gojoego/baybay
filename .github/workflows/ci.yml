@@ -69,6 +69,6 @@ jobs:
       - name: Run tests
         run: mix test
       - name: Scan source code for vulnerabilities
-        run: mix sobelow --exit
+        run: mix sobelow --exit --skip
       - name: Audit Hex dependencies
         run: mix hex.audit

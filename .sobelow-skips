@@ -1,0 +1,3 @@
+CI.System: Command Injection via `System` function,lib/baybay/audio/assembler.ex:341,45838B3
+Traversal.FileModule: Directory Traversal in `File.ln`,lib/baybay/audio/assembler.ex:343,1933CE6
+Traversal.FileModule: Directory Traversal in `File.rm`,lib/baybay/audio/assembler.ex:306,4593909

@@ -33,7 +33,8 @@
 - [ ] Update project documentation.
 - [ ] Select an initial Spanish song.
 - [ ] Verify lyrics and recording rights.
-- [ ] Install and configure FFmpeg.
+- [x] Verify local FFmpeg and implement the audio Assembler operations.
+- [x] Add FFmpeg-independent Assembler unit tests.
 - [ ] Identify a 30–60-second song excerpt.
 - [ ] Identify lyric segment timestamps.
 - [ ] Prepare vocabulary and grammar explanations.
