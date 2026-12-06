@@ -1,6 +1,8 @@
 defmodule Baybay.Audio.AssemblerTest do
   use ExUnit.Case, async: true
 
+  import ExUnit.CaptureLog
+
   alias Baybay.Audio.Assembler
 
   @executable "/test/bin/ffmpeg"
@@ -154,24 +156,59 @@ defmodule Baybay.Audio.AssemblerTest do
     assert Assembler.generate_silence(1, @wav, deps) == {:error, {:output_path_error, :eacces}}
   end
 
-  test "tries PATH first, then the Apple Silicon Homebrew path" do
-    resolve = fn
-      "ffmpeg" -> nil
-      "/opt/homebrew/bin/ffmpeg" = executable -> executable
+  test "uses an explicitly configured executable instead of PATH" do
+    configured = "/trusted/bin/ffmpeg"
+
+    deps =
+      Map.merge(dependencies(), %{
+        ffmpeg_executable: configured,
+        find_executable: fn ^configured -> configured end
+      })
+
+    assert Assembler.generate_silence(1, @wav, deps) == {:ok, @wav}
+    assert_received {:command, ^configured, _, _}
+  end
+
+  test "rejects malformed executable configuration before resolution or staging" do
+    deps = %{no_io() | dir?: fn _ -> true end, lstat: fn _ -> {:error, :enoent} end}
+
+    for invalid <- [false, "", "relative/ffmpeg", "/bad\0path", <<255>>] do
+      assert Assembler.generate_silence(1, @wav, Map.put(deps, :ffmpeg_executable, invalid)) ==
+               {:error, :invalid_ffmpeg_configuration}
     end
+  end
 
-    assert Assembler.generate_silence(1, @wav, %{dependencies() | find_executable: resolve}) ==
-             {:ok, @wav}
+  @tag :tmp_dir
+  test "rejects missing or non-executable configured files without falling back to PATH", %{
+    tmp_dir: dir
+  } do
+    existing = Path.join(dir, "not-executable")
+    File.write!(existing, "placeholder")
+    File.chmod!(existing, 0o600)
 
-    assert_received {:command, "/opt/homebrew/bin/ffmpeg", _, _}
+    for path <- [existing, Path.join(dir, "missing")] do
+      deps =
+        Map.merge(no_io(), %{
+          ffmpeg_executable: path,
+          dir?: fn _ -> true end,
+          lstat: fn _ -> {:error, :enoent} end,
+          find_executable: fn ^path -> System.find_executable(path) end
+        })
 
-    assert Assembler.generate_silence(1, @wav, %{
-             dependencies()
-             | find_executable: fn
-                 "ffmpeg" -> @executable
-                 _ -> flunk("fallback was consulted after PATH resolved FFmpeg")
-               end
-           }) == {:ok, @wav}
+      assert Assembler.generate_silence(1, @wav, deps) == {:error, :invalid_ffmpeg_configuration}
+    end
+  end
+
+  test "rejects invalid staging root configuration without invoking the staging adapter" do
+    for invalid <- [false, "relative", "/bad\0path"] do
+      deps =
+        Map.merge(dependencies(), %{
+          staging_root: invalid,
+          create_stage: fn _ -> flunk("created a stage for invalid root") end
+        })
+
+      assert Assembler.generate_silence(1, @wav, deps) == {:error, :invalid_staging_root}
+    end
   end
 
   test "missing FFmpeg prevents staging or execution" do
@@ -229,6 +266,7 @@ defmodule Baybay.Audio.AssemblerTest do
     destination = Path.join(dir, "lesson.wav")
 
     deps = %{
+      staging_root: dir,
       find_executable: fn "ffmpeg" -> @executable end,
       run_command: fn _, args, _ ->
         File.write!(List.last(args), "staged")
@@ -263,6 +301,7 @@ defmodule Baybay.Audio.AssemblerTest do
     File.ln_s!(absent, link)
 
     deps = %{
+      staging_root: dir,
       find_executable: fn "ffmpeg" -> @executable end,
       run_command: fn _, args, _ ->
         File.write!(List.last(args), "complete")
@@ -276,7 +315,72 @@ defmodule Baybay.Audio.AssemblerTest do
     no_run = %{deps | run_command: fn _, _, _ -> flunk("ran FFmpeg for a dangling symlink") end}
     assert Assembler.generate_silence(1, link, no_run) == {:error, :output_exists}
     assert File.read_link!(link) == absent
+    assert Assembler.generate_silence(1, destination, no_run) == {:error, :output_exists}
+    assert File.read!(destination) == "complete"
     assert Enum.sort(File.ls!(dir)) == ["lesson.wav", "link.wav"]
+  end
+
+  @tag :tmp_dir
+  test "creates a private stage under the configured root and preserves unexpected files", %{
+    tmp_dir: dir
+  } do
+    root = Path.join(dir, "staging space")
+    output = Path.join(dir, "failed.wav")
+    File.mkdir!(root)
+
+    deps = %{
+      staging_root: root,
+      find_executable: fn "ffmpeg" -> @executable end,
+      run_command: fn _, args, _ ->
+        staged = List.last(args)
+        stage = Path.dirname(staged)
+        assert Path.dirname(stage) == root
+        assert Bitwise.band(File.stat!(stage).mode, 0o777) == 0o700
+        File.write!(staged, "partial audio")
+        File.write!(Path.join(stage, "unexpected"), "keep")
+        send(self(), {:stage, stage})
+        {"encode failed", 1}
+      end
+    }
+
+    log =
+      capture_log(fn ->
+        assert Assembler.generate_silence(1, output, deps) == {:error, {1, "encode failed"}}
+      end)
+
+    assert log =~ "staging cleanup failed"
+    assert_received {:stage, stage}
+    assert File.ls!(stage) == ["unexpected"]
+    assert File.read!(Path.join(stage, "unexpected")) == "keep"
+    refute File.exists?(output)
+  end
+
+  @tag :tmp_dir
+  test "rejects a shared writable staging root without a sticky bit", %{tmp_dir: dir} do
+    root = Path.join(dir, "shared")
+    File.mkdir!(root)
+    File.chmod!(root, 0o777)
+
+    deps = %{
+      staging_root: root,
+      find_executable: fn "ffmpeg" -> @executable end,
+      run_command: fn _, _, _ -> flunk("ran FFmpeg with an unsafe staging root") end
+    }
+
+    assert Assembler.generate_silence(1, Path.join(dir, "lesson.wav"), deps) ==
+             {:error, {:output_setup_failed, :eacces}}
+
+    assert File.ls!(root) == []
+  end
+
+  test "reports cleanup errors without masking a successful publication" do
+    deps = %{dependencies() | cleanup: fn _ -> {:error, :eacces} end}
+
+    assert capture_log(fn ->
+             assert Assembler.generate_silence(1, @wav, deps) == {:ok, @wav}
+           end) =~ "staging cleanup failed"
+
+    assert_received {:publish, @staged, _}
   end
 
   defp dependencies do
@@ -294,7 +398,10 @@ defmodule Baybay.Audio.AssemblerTest do
         send(self(), {:publish, staged, destination})
         :ok
       end,
-      cleanup: fn stage -> send(self(), {:cleanup, stage}) end
+      cleanup: fn stage ->
+        send(self(), {:cleanup, stage})
+        :ok
+      end
     }
   end
 

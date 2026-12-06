@@ -4,9 +4,14 @@ defmodule Baybay.Audio.Assembler do
 
   Use trusted source files and a caller-controlled output directory. Paths are local
   filesystem paths. A destination must have an existing parent and must not already
-  exist. FFmpeg writes to a staging file, which is published only after a successful
-  encode. The destination filesystem must support hard links.
+  exist. FFmpeg writes into a private directory created under an application-selected
+  staging root. The staging root and destination must be on the same filesystem, with
+  hard-link support. See the development guide for configuration and trust assumptions.
   """
+
+  import Bitwise, only: [band: 2]
+
+  require Logger
 
   @pcm_options ~w(-ar 44100 -ac 2 -c:a pcm_s16le)
   @silence_source "anullsrc=r=44100:cl=stereo"
@@ -36,6 +41,10 @@ defmodule Baybay.Audio.Assembler do
              | :output_directory_not_found
              | :output_exists
              | :executable_not_found
+             | :invalid_ffmpeg_configuration
+             | :invalid_staging_root
+             | {:staging_command_failed, pos_integer(), binary()}
+             | {:staging_command_start_failed, atom()}
              | {:output_path_error | :output_setup_failed | :output_publish_failed, File.posix()}
              | {:command_start_failed, atom()}
              | {pos_integer(), binary()}}
@@ -45,12 +54,19 @@ defmodule Baybay.Audio.Assembler do
           optional(:regular?) => (Path.t() -> boolean()),
           optional(:dir?) => (Path.t() -> boolean()),
           optional(:lstat) => (Path.t() -> {:ok, File.Stat.t()} | {:error, File.posix()}),
+          optional(:ffmpeg_executable) => Path.t() | nil,
+          optional(:staging_root) => Path.t() | nil,
           optional(:find_executable) => (binary() -> Path.t() | nil),
           optional(:run_command) => (Path.t(), [binary()], keyword() ->
                                        {binary(), non_neg_integer()}),
-          optional(:create_stage) => (Path.t() -> {:ok, Path.t()} | {:error, File.posix()}),
+          optional(:create_stage) => (Path.t() ->
+                                        {:ok, Path.t()}
+                                        | {:error, File.posix()}
+                                        | {:error,
+                                           {:staging_command_failed, pos_integer(), binary()}}
+                                        | {:error, {:staging_command_start_failed, atom()}}),
           optional(:publish) => (Path.t(), Path.t() -> :ok | {:error, File.posix()}),
-          optional(:cleanup) => (Path.t() -> term())
+          optional(:cleanup) => (Path.t() -> :ok | {:error, File.posix()})
         }
 
   @doc """
@@ -177,7 +193,7 @@ defmodule Baybay.Audio.Assembler do
          :ok <- require_output_directory(parent, deps),
          :ok <- require_unused_destination(destination, deps),
          {:ok, executable} <- resolve_ffmpeg(deps),
-         {:ok, stage} <- setup_stage(parent, deps) do
+         {:ok, stage} <- setup_stage(deps) do
       try do
         staged_output = Path.join(stage, "audio")
 
@@ -189,7 +205,7 @@ defmodule Baybay.Audio.Assembler do
           {:ok, output_path}
         end
       after
-        deps.cleanup.(stage)
+        cleanup_stage(stage, deps)
       end
     end
   end
@@ -213,33 +229,84 @@ defmodule Baybay.Audio.Assembler do
     end
   end
 
+  defp resolve_ffmpeg(%{ffmpeg_executable: nil, find_executable: find_executable}) do
+    absolute_path(find_executable.("ffmpeg"), :executable_not_found)
+  end
+
   defp resolve_ffmpeg(deps) do
-    case deps.find_executable.("ffmpeg") || deps.find_executable.("/opt/homebrew/bin/ffmpeg") do
-      nil -> {:error, :executable_not_found}
-      executable -> {:ok, executable}
+    with {:ok, configured} <- absolute_path(deps.ffmpeg_executable, :invalid_ffmpeg_configuration) do
+      absolute_path(deps.find_executable.(configured), :invalid_ffmpeg_configuration)
     end
   end
 
-  defp setup_stage(parent, deps) do
-    case deps.create_stage.(parent) do
-      {:ok, stage} -> {:ok, stage}
-      {:error, reason} -> {:error, {:output_setup_failed, reason}}
-    end
+  defp absolute_path(path, error) when is_binary(path) do
+    if Path.type(path) == :absolute, do: local_path(path, error), else: {:error, error}
   end
 
-  defp create_stage(parent) do
-    suffix = Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
-    stage = Path.join(parent, ".baybay-#{suffix}")
+  defp absolute_path(_path, error), do: {:error, error}
 
-    with :ok <- File.mkdir(stage) do
-      case File.chmod(stage, 0o700) do
-        :ok ->
-          {:ok, stage}
+  defp setup_stage(deps) do
+    staging_root = if is_nil(deps.staging_root), do: System.tmp_dir(), else: deps.staging_root
 
-        {:error, reason} ->
-          File.rmdir(stage)
-          {:error, reason}
+    with true <- is_binary(staging_root) and Path.type(staging_root) == :absolute,
+         {:ok, root} <- local_path(Path.absname(staging_root), :invalid_staging_root) do
+      case deps.create_stage.(root) do
+        {:ok, stage} -> {:ok, stage}
+        {:error, reason} when is_atom(reason) -> {:error, {:output_setup_failed, reason}}
+        {:error, _reason} = error -> error
       end
+    else
+      false -> {:error, :invalid_staging_root}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp create_stage(root) do
+    with {:ok, %File.Stat{type: :directory, mode: mode}} <- File.stat(root),
+         :ok <- check_staging_mode(mode) do
+      make_private_stage(root)
+    else
+      {:ok, _stat} -> {:error, :enotdir}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp check_staging_mode(mode) do
+    # A writable shared root needs the sticky bit to protect other users' entries.
+    if band(mode, 0o022) != 0 and band(mode, 0o1000) == 0,
+      do: {:error, :eacces},
+      else: :ok
+  end
+
+  defp make_private_stage(root) do
+    template = Path.join(root, ".baybay-XXXXXXXXXX")
+
+    # BSD and GNU mktemp create with private permissions in the mkdir itself.
+    case System.cmd("/usr/bin/mktemp", ["-d", template], stderr_to_stdout: true) do
+      {output, 0} -> {:ok, String.replace_suffix(output, "\n", "")}
+      {output, status} -> {:error, {:staging_command_failed, status, output}}
+    end
+  rescue
+    error in ErlangError -> {:error, {:staging_command_start_failed, error.original}}
+  end
+
+  defp cleanup_stage(stage, deps) do
+    case deps.cleanup.(stage) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning(
+          "Baybay audio staging cleanup failed for #{inspect(stage)}: #{inspect(reason)}"
+        )
+    end
+  end
+
+  defp remove_stage(stage) do
+    case File.rm(Path.join(stage, "audio")) do
+      :ok -> File.rmdir(stage)
+      {:error, :enoent} -> File.rmdir(stage)
+      {:error, _reason} = error -> error
     end
   end
 
@@ -261,8 +328,12 @@ defmodule Baybay.Audio.Assembler do
   end
 
   defp dependencies(overrides) do
+    config = Application.get_env(:baybay, __MODULE__, [])
+
     Map.merge(
       %{
+        ffmpeg_executable: config[:ffmpeg_executable],
+        staging_root: config[:staging_root],
         regular?: &File.regular?/1,
         dir?: &File.dir?/1,
         lstat: &File.lstat/1,
@@ -270,7 +341,7 @@ defmodule Baybay.Audio.Assembler do
         run_command: &System.cmd/3,
         create_stage: &create_stage/1,
         publish: &File.ln/2,
-        cleanup: &File.rm_rf/1
+        cleanup: &remove_stage/1
       },
       overrides
     )

@@ -5,6 +5,14 @@ This is a web application written using the Phoenix web framework.
 - Use `mix precommit` alias when you are done with all changes and fix any pending issues
 - Use the already included and available `:req` (`Req`) library for HTTP requests, **avoid** `:httpoison`, `:tesla`, and `:httpc`. Req is included by default and is the preferred HTTP client for Phoenix apps
 
+### MVP development
+
+- Prefer the simplest implementation that satisfies the current requirements and delivers a usable product.
+- Reuse working code. Add abstractions and optimizations when a current requirement or measured problem calls for them.
+- Write meaningful tests for core behavior and realistic failure cases.
+- Defer production infrastructure and controls for features that do not exist yet. Continue to meet existing security requirements and verification gates.
+- Flag future concerns briefly and keep implementation focused on the current objective.
+
 ### Phoenix v1.8 guidelines
 
 - **Always** begin your LiveView templates with `<Layouts.app flash={@flash} ...>` which wraps all inner content
