@@ -12,7 +12,11 @@ defmodule Baybay.Audio.LessonBuilderTest do
     translation: "The sun."
   }
 
-  def extract("sample.wav", 1, 2, path), do: write(path, "clip")
+  def extract("sample.wav", 1, 2, path) do
+    send(self(), {:workspace, Path.dirname(path)})
+    write(path, "clip")
+  end
+
   def normalize_loudness(clip, path), do: write(path, "music:" <> File.read!(clip))
   def generate_silence(0.25, path), do: write(path, "|")
   def generate("fail", _, _), do: {:error, :voice_failed}
@@ -29,6 +33,8 @@ defmodule Baybay.Audio.LessonBuilderTest do
     output = Path.join(dir, "lesson.mp3")
     assert {:ok, ^output} = LessonBuilder.build(@lesson, output, @modules)
     assert File.read!(output) == "music:clip|es:Sol|en:Sun.|en:The sun."
+    assert_received {:workspace, workspace}
+    refute File.exists?(workspace)
     assert File.ls!(dir) == ["lesson.mp3"]
   end
 
@@ -38,6 +44,8 @@ defmodule Baybay.Audio.LessonBuilderTest do
     assert {:error, :voice_failed} =
              LessonBuilder.build(lesson, Path.join(dir, "lesson.mp3"), @modules)
 
+    assert_received {:workspace, workspace}
+    refute File.exists?(workspace)
     assert File.ls!(dir) == []
   end
 end

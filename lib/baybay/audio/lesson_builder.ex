@@ -7,15 +7,9 @@ defmodule Baybay.Audio.LessonBuilder do
     assembler = Keyword.get(modules, :assembler, Assembler)
     narrator = Keyword.get(modules, :narrator, Narrator)
 
-    dir =
-      Path.join(
-        Path.dirname(output),
-        ".lesson-" <> Base.url_encode64(:crypto.strong_rand_bytes(12))
-      )
-
     with {:ok, lines} <- Lesson.script(lesson),
          :ok <- validate(lesson),
-         :ok <- File.mkdir(dir) do
+         {:ok, dir} <- Assembler.create_workspace() do
       try do
         with {:ok, clip} <-
                extractor.extract(
@@ -31,8 +25,22 @@ defmodule Baybay.Audio.LessonBuilder do
           assembler.concatenate(Enum.intersperse([music | speech], pause), output)
         end
       after
-        File.rm_rf(dir)
+        cleanup(dir, lines)
       end
+    end
+  end
+
+  # Only remove files the builder can create. Leave unexpected entries intact.
+  defp cleanup(dir, lines) do
+    speech = for index <- 0..(length(lines) - 1), ext <- ["aiff", "wav"], do: "#{index}.#{ext}"
+
+    for name <- ["clip.wav", "music.wav", "pause.wav" | speech] do
+      :file.delete(Path.join(dir, name))
+    end
+
+    case File.rmdir(dir) do
+      :ok -> :ok
+      {:error, reason} -> IO.warn("Could not clean lesson workspace #{dir}: #{inspect(reason)}")
     end
   end
 
