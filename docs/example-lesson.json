@@ -1,0 +1,11 @@
+{
+  "source": "~/baybay-assets/source/example.aiff",
+  "start": 0,
+  "duration": 3,
+  "pause_ms": 500,
+  "entries": [
+    {"spanish": "Leo", "english": "I read.", "grammar": "First person singular of leer."},
+    {"spanish": "en casa", "english": "At home."}
+  ],
+  "translation": "I read at home."
+}

@@ -346,4 +346,7 @@ defmodule Baybay.Audio.Assembler do
       overrides
     )
   end
+
+  @doc "Creates a private workspace under the configured staging root. Caller owns cleanup."
+  def create_workspace, do: setup_stage(dependencies(%{}))
 end

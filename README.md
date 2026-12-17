@@ -25,6 +25,7 @@ Early development.
 ## Documentation
 
 - [Project Overview](docs/PROJECT.md)
+- [Generate a local audio lesson](docs/DEVELOPMENT.md#generate-a-local-audio-lesson)
 - [Architecture Decisions](docs/decisions/)
 
 ## License

@@ -143,3 +143,27 @@ mix deps.get
 ## Deployment
 
 Production deployment instructions are pending.
+
+## Generate a local audio lesson
+
+On macOS, install the Paulina and Samantha voices and Homebrew FFmpeg at
+`/opt/homebrew/bin/ffmpeg` (required by Extractor). Keep local assets outside Git.
+Use the same filesystem for system temp, Assembler staging and output.
+
+Try the original spoken example from the repository root with fresh filenames.
+
+```sh
+mkdir -p ~/baybay-assets/{source,lessons,output}
+test ! -e ~/baybay-assets/source/example.aiff && say -v Paulina -r 150 -o ~/baybay-assets/source/example.aiff 'Leo en casa.'
+mix baybay.generate_lesson docs/example-lesson.json ~/baybay-assets/output/example.mp3
+afplay ~/baybay-assets/output/example.mp3
+```
+
+Copy [the example](example-lesson.json) to your lessons directory and edit it
+for a trusted local recording. Source paths support ~ and resolve relative to
+the current working directory. Specify start and duration in seconds. Use
+ordered entries with Spanish text, English translation including context,
+and optional grammar. The full English translation plays last. A positive
+integer pause_ms (default 500) separates segments. Use a fresh MP3 path
+in an existing directory for each run. Inspect the result with
+`ffprobe -hide_banner ~/baybay-assets/output/example.mp3`.
